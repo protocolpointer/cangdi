@@ -22,10 +22,6 @@
 
 > 非官方项目，与 DeepSeek 无关联。应用不包含官方前端代码，运行时加载官方托管的页面。
 
-<p align="center">
-  <img src="docs/images/app-settings.png" width="260" alt="首次启动的设置页" />
-  <img src="docs/images/icon-preview.png" width="420" alt="启动器图标" />
-</p>
 
 ## 特性
 
