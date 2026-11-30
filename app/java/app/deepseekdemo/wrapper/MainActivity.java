@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.util.Log;
 import android.view.View;
 import android.view.Window;
 import android.webkit.DownloadListener;
@@ -37,6 +38,8 @@ import android.webkit.WebViewClient;
 import android.widget.EditText;
 import android.widget.ProgressBar;
 import android.widget.Toast;
+
+import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -63,6 +66,7 @@ public class MainActivity extends Activity {
     private static final int REQ_WEB_PERMISSIONS = 1002;
 
     private static final String BRIDGE_NAME = "DeepSeekDemoBridge";
+    private static final String TAG = "Cangdi";
 
     private WebView webView;
     private ProgressBar progress;
@@ -72,7 +76,13 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingPermissionRequest;
     private String lastErrorUrl;
 
-    private final Map<String, BlobSink> blobSinks = new HashMap<String, BlobSink>();
+    /**
+     * Mirrors WebView.getUrl() for use off the UI thread: the JS bridge runs on the
+     * "JavaBridge" thread, and touching a WebView from there throws IllegalStateException.
+     */
+    private volatile String pageUrl;
+
+    private final Map<String, Sink> blobSinks = new HashMap<String, Sink>();
     private int blobSeq = 0;
 
     @Override
@@ -276,13 +286,20 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
+            pageUrl = url;
             progress.setVisibility(View.VISIBLE);
         }
 
         @Override
         public void onPageFinished(WebView view, String url) {
+            pageUrl = url;
             progress.setVisibility(View.GONE);
             injectBridgeScript();
+        }
+
+        @Override
+        public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+            pageUrl = url;
         }
 
         @Override
@@ -326,6 +343,11 @@ public class MainActivity extends Activity {
 
         @Override
         public void onPermissionRequest(final PermissionRequest request) {
+            final StringBuilder requested = new StringBuilder();
+            for (String resource : request.getResources()) {
+                requested.append(resource).append(' ');
+            }
+            Log.i(TAG, "onPermissionRequest: " + requested);
             List<String> needed = new ArrayList<>();
             for (String resource : request.getResources()) {
                 if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)
@@ -426,6 +448,18 @@ public class MainActivity extends Activity {
         @Override
         public void onDownloadStart(String url, String userAgent, String contentDisposition,
                                     String mimetype, long contentLength) {
+            // Fallback: if the page's anchor click was not intercepted, WebView may hand us
+            // the blob URL here. DownloadManager cannot fetch blob:, so route it back to JS.
+            if (url != null && url.startsWith("blob:")) {
+                String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                Log.i(TAG, "blob reached DownloadListener: " + fileName);
+                if (webView != null) {
+                    String js = "window.__dsDemoSaveBlob && window.__dsDemoSaveBlob("
+                            + JSONObject.quote(url) + "," + JSONObject.quote(fileName) + ")";
+                    webView.evaluateJavascript(js, null);
+                }
+                return;
+            }
             try {
                 DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
                 request.addRequestHeader("User-Agent", userAgent);
@@ -462,6 +496,10 @@ public class MainActivity extends Activity {
     // ---- blob download bridge -------------------------------------------------
 
     private void injectBridgeScript() {
+        injectBridgeScript(0);
+    }
+
+    private void injectBridgeScript(final int attempt) {
         try {
             InputStream in = getResources().openRawResource(R.raw.inject);
             ByteArrayOutputStream buffer = new ByteArrayOutputStream();
@@ -471,23 +509,45 @@ public class MainActivity extends Activity {
                 buffer.write(chunk, 0, read);
             }
             in.close();
-            if (webView != null) {
-                webView.evaluateJavascript(buffer.toString("UTF-8"), null);
+            final String script = buffer.toString("UTF-8") + "\n;!!window.__dsDemoBridgeInstalled";
+            if (webView == null) {
+                return;
             }
-        } catch (Exception ignored) {
+            webView.evaluateJavascript(script, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    boolean installed = "true".equals(value);
+                    Log.i(TAG, "inject attempt " + attempt + " installed=" + installed);
+                    if (!installed && attempt < 3) {
+                        webView.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                injectBridgeScript(attempt + 1);
+                            }
+                        }, 800L);
+                    } else if (!installed) {
+                        Log.e(TAG, "injection failed on " + Build.MANUFACTURER + " " + Build.MODEL);
+                        toastOnUi("导出功能未就绪，请反馈机型：" + Build.MANUFACTURER + " " + Build.MODEL);
+                    }
+                }
+            });
+        } catch (Exception e) {
+            Log.e(TAG, "inject failed", e);
         }
     }
 
     private boolean isTrustedPage() {
-        String url = webView != null ? webView.getUrl() : null;
+        String url = pageUrl;
         if (url == null) {
-            return false;
+            // Called before the first page commit; the bridge only exists inside our WebView,
+            // which is restricted to deepseek.com anyway.
+            return true;
         }
         String host = Uri.parse(url).getHost();
         return host != null && (host.equals(ALLOWED_HOST) || host.endsWith("." + ALLOWED_HOST));
     }
 
-    /**
+        /**
      * Receives blobs the page tries to download through a detached anchor element,
      * which Android WebView cannot route to DownloadManager on its own.
      */
@@ -495,40 +555,54 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String begin(String name, String mime) {
-            if (!isTrustedPage()) {
-                return "";
-            }
             try {
-                BlobSink sink = new BlobSink(MainActivity.this, name, mime);
+                if (!isTrustedPage()) {
+                    Log.w(TAG, "begin rejected: " + pageUrl);
+                    toastOnUi("导出被拒绝：页面来源异常");
+                    return "";
+                }
+                Sink sink = createSink(MainActivity.this, name, mime);
                 String id = "blob-" + (++blobSeq);
                 synchronized (blobSinks) {
                     blobSinks.put(id, sink);
                 }
+                Log.i(TAG, "begin " + id + " name=" + sink.getDisplayName() + " mime=" + mime);
+                toastOnUi("开始导出：" + sink.getDisplayName());
                 return id;
-            } catch (Exception e) {
+            } catch (Throwable t) {
+                Log.e(TAG, "begin failed", t);
+                toastOnUi("导出失败（" + t.getClass().getSimpleName() + "）：" + t.getMessage());
                 return "";
             }
         }
 
         @JavascriptInterface
+        public void report(String message) {
+            Log.i(TAG, "js: " + message);
+            toastOnUi(message);
+        }
+
+        @JavascriptInterface
         public void chunk(String id, String base64) {
-            BlobSink sink;
+            Sink sink;
             synchronized (blobSinks) {
                 sink = blobSinks.get(id);
             }
             if (sink == null) {
+                Log.w(TAG, "chunk for unknown id " + id);
                 return;
             }
             try {
                 sink.write(Base64.decode(base64, Base64.DEFAULT));
-            } catch (Exception e) {
+            } catch (Throwable t) {
+                Log.e(TAG, "chunk failed", t);
                 sink.fail();
             }
         }
 
         @JavascriptInterface
         public String finish(String id) {
-            BlobSink sink;
+            Sink sink;
             synchronized (blobSinks) {
                 sink = blobSinks.remove(id);
             }
@@ -538,9 +612,10 @@ public class MainActivity extends Activity {
             final String result;
             try {
                 result = sink.finish();
-            } catch (Exception e) {
+            } catch (Throwable t) {
+                Log.e(TAG, "finish failed", t);
                 sink.abort();
-                toastOnUi("保存失败");
+                toastOnUi("保存失败（" + t.getClass().getSimpleName() + "）：" + t.getMessage());
                 return "";
             }
             toastOnUi("已保存：" + result);
@@ -549,7 +624,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void abort(String id) {
-            BlobSink sink;
+            Sink sink;
             synchronized (blobSinks) {
                 sink = blobSinks.remove(id);
             }
@@ -568,87 +643,102 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Streams one blob to the Downloads collection (API 29+) or app storage (API 26-28). */
-    private static class BlobSink {
+    // ---- sinks -----------------------------------------------------------------
 
+    /** Where one exported blob is streamed to. */
+    private interface Sink {
+        void write(byte[] data);
+        void fail();
+        String finish() throws IOException;
+        void abort();
+        String getDisplayName();
+    }
+
+    static String sanitizeName(String name) {
+        String cleaned = name == null
+                ? "" : name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
+        return cleaned.isEmpty() ? "download.bin" : cleaned;
+    }
+
+    /**
+     * MediaStore keeps the class loader from touching API-29 types on older devices,
+     * and falls back to app storage if the Downloads collection is unavailable.
+     */
+    private static Sink createSink(Context context, String rawName, String rawMime) throws IOException {
+        String name = sanitizeName(rawName);
+        String mime = rawMime == null || rawMime.isEmpty()
+                ? "application/octet-stream" : rawMime;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                return new MediaStoreSink(context, name, mime);
+            } catch (Throwable t) {
+                Log.e(TAG, "MediaStore sink unavailable, falling back to app storage", t);
+            }
+        }
+        return new AppDirSink(context, name);
+    }
+
+    /** API 29+: public Downloads collection, no permission required. */
+    private static class MediaStoreSink implements Sink {
         private final Context context;
         private final String displayName;
-        private final String mime;
-        private OutputStream out;
         private Uri uri;
-        private File file;
+        private OutputStream out;
         private boolean broken;
 
-        BlobSink(Context activityContext, String rawName, String rawMime) throws IOException {
-            this.context = activityContext.getApplicationContext();
-            this.displayName = sanitize(rawName);
-            this.mime = rawMime == null || rawMime.isEmpty()
-                    ? "application/octet-stream" : rawMime;
-            open();
-        }
+        MediaStoreSink(Context context, String name, String mime) throws IOException {
+            this.context = context.getApplicationContext();
+            this.displayName = name;
 
-        private static String sanitize(String name) {
-            String cleaned = name == null
-                    ? "" : name.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_").trim();
-            return cleaned.isEmpty() ? "download.bin" : cleaned;
-        }
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(MediaStore.Downloads.MIME_TYPE, mime);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
 
-        private void open() throws IOException {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.DISPLAY_NAME, displayName);
-                values.put(MediaStore.Downloads.MIME_TYPE, mime);
-                values.put(MediaStore.Downloads.IS_PENDING, 1);
-                uri = context.getContentResolver()
-                        .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                if (uri == null) {
-                    throw new IOException("MediaStore insert failed");
-                }
-                out = context.getContentResolver().openOutputStream(uri);
-                if (out == null) {
-                    throw new IOException("MediaStore open failed");
-                }
-            } else {
-                File dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                if (dir == null) {
-                    throw new IOException("no external files dir");
-                }
-                if (!dir.exists() && !dir.mkdirs()) {
-                    throw new IOException("mkdirs failed");
-                }
-                file = new File(dir, displayName);
-                out = new FileOutputStream(file);
+            Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            uri = this.context.getContentResolver().insert(collection, values);
+            if (uri == null) {
+                throw new IOException("MediaStore insert 返回空");
+            }
+            out = this.context.getContentResolver().openOutputStream(uri);
+            if (out == null) {
+                throw new IOException("MediaStore openOutputStream 返回空");
             }
         }
 
-        void write(byte[] data) {
+        @Override
+        public void write(byte[] data) {
             if (broken || out == null) {
                 return;
             }
             try {
                 out.write(data);
             } catch (IOException e) {
+                Log.e(TAG, "write failed", e);
                 broken = true;
             }
         }
 
-        void fail() {
+        @Override
+        public void fail() {
             broken = true;
         }
 
-        String finish() throws IOException {
+        @Override
+        public String finish() throws IOException {
             out.flush();
             out.close();
-            if (uri != null) {
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Downloads.IS_PENDING, 0);
-                context.getContentResolver().update(uri, values, null, null);
-                return "下载/" + displayName;
+            if (broken) {
+                throw new IOException("写入过程中出错");
             }
-            return file != null ? file.getAbsolutePath() : "";
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.IS_PENDING, 0);
+            context.getContentResolver().update(uri, values, null, null);
+            return "下载/" + displayName;
         }
 
-        void abort() {
+        @Override
+        public void abort() {
             try {
                 if (out != null) {
                     out.close();
@@ -658,12 +748,78 @@ public class MainActivity extends Activity {
             if (uri != null) {
                 try {
                     context.getContentResolver().delete(uri, null, null);
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
             }
-            if (file != null) {
-                file.delete();
+        }
+
+        @Override
+        public String getDisplayName() {
+            return displayName;
+        }
+    }
+
+    /** Fallback for devices where MediaStore is unusable: app-specific external storage. */
+    private static class AppDirSink implements Sink {
+        private final String displayName;
+        private final File file;
+        private final OutputStream out;
+        private boolean broken;
+
+        AppDirSink(Context context, String name) throws IOException {
+            this.displayName = name;
+            File dir = context.getApplicationContext()
+                    .getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (dir == null) {
+                throw new IOException("无外部存储目录");
             }
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw new IOException("无法创建目录");
+            }
+            file = new File(dir, name);
+            out = new FileOutputStream(file);
+        }
+
+        @Override
+        public void write(byte[] data) {
+            if (broken) {
+                return;
+            }
+            try {
+                out.write(data);
+            } catch (IOException e) {
+                Log.e(TAG, "write failed", e);
+                broken = true;
+            }
+        }
+
+        @Override
+        public void fail() {
+            broken = true;
+        }
+
+        @Override
+        public String finish() throws IOException {
+            out.flush();
+            out.close();
+            if (broken) {
+                throw new IOException("写入过程中出错");
+            }
+            return file.getAbsolutePath();
+        }
+
+        @Override
+        public void abort() {
+            try {
+                out.close();
+            } catch (IOException ignored) {
+            }
+            file.delete();
+        }
+
+        @Override
+        public String getDisplayName() {
+            return displayName;
         }
     }
 }

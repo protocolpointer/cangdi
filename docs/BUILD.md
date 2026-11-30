@@ -82,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Unsigned
 ## 校验产物
 
 ```powershell
-node tools\verify-apk.js dist\沧滴-v1.4.apk     # 期望输出 RESULT: OK
+node tools\verify-apk.js dist\cangdi-v1.6.6.apk   # 期望输出 RESULT: OK
 ```
 
 另外建议手动确认：
