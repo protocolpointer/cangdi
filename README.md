@@ -4,7 +4,7 @@
 >
 > DeepSeek 网页版在高峰时段经常要排队，历史记录也都留在网页里。这个 App 走 API 通道，三步就能把阵地搬过来：
 >
-> 1. **装**：从 [Releases](../../releases) 下载 `沧滴-*.apk`，装到手机上；
+> 1. **装**：从 [Releases](../../releases) 下载 `cangdi-*.apk`，装到手机上；
 > 2. **填**：到 [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) 申请一个 API Key，粘贴进 App 的「设置」；
 > 3. **搬**：在网页版的设置里「导出」聊天数据拿到 ZIP，再到 App 的「设置 → 数据管理 → 导入历史对话」把这个 ZIP 上传，历史记录就过来了。
 >
@@ -35,7 +35,7 @@
 
 ## 安装
 
-从 [Releases](../../releases) 下载 `沧滴-v*.apk`，传到手机后用文件管理器打开：
+从 [Releases](../../releases) 下载 `cangdi-v*.apk`，传到手机后用文件管理器打开：
 
 1. 首次会提示「禁止安装未知来源应用」，按提示允许当前文件管理器安装；
 2. 如出现 Play 保护机制提示，选择「仍然安装」；
