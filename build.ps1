@@ -69,7 +69,10 @@ $stringsXml = Get-Content (Join-Path $app 'res\values\strings.xml') -Raw -Encodi
 $appLabel = [regex]::Match($stringsXml, '<string name="app_name">([^<]+)</string>').Groups[1].Value
 if (-not $appLabel) { throw 'Could not read app_name from res\values\strings.xml' }
 
-$apkName  = if ($Unsigned) { "$appLabel-v$versionName-unsigned.apk" } else { "$appLabel-v$versionName.apk" }
+# ASCII artifact name: non-ASCII filenames get mangled by some upload paths
+# (the v1.4 GitHub release asset ended up as "-v1.4.apk").
+$apkBase  = 'cangdi'
+$apkName  = if ($Unsigned) { "$apkBase-v$versionName-unsigned.apk" } else { "$apkBase-v$versionName.apk" }
 $finalApk = Join-Path $dist $apkName
 
 # ---- signing material ------------------------------------------------------

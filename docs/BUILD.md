@@ -64,7 +64,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Unsigned
 | 7 | `zipalign` | 4 字节对齐、未压缩条目对齐 |
 | 8 | `apksigner` | v2 + v3 签名，输出到 `dist/` |
 
-版本号与应用名不写死在脚本里：`build.ps1` 从 `AndroidManifest.xml` 读 `versionCode` / `versionName`，从 `res/values/strings.xml` 读 `app_name`，输出文件名即 `<应用名>-v<版本>.apk`。
+版本号与应用名不写死在脚本里：`build.ps1` 从 `AndroidManifest.xml` 读 `versionCode` / `versionName`，从 `res/values/strings.xml` 读 `app_name`（仅用于日志）。输出文件名固定用 ASCII 前缀：`cangdi-v<版本>.apk` —— 中文文件名在部分上传/同步环节会被吞掉，v1.4 的 Release 附件就曾变成 `-v1.4.apk`。
 
 ## 脚本
 
