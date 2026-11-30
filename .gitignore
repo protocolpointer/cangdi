@@ -1,0 +1,26 @@
+# Signing material - never commit
+keystore/
+*.p12
+*.jks
+*.keystore
+
+# Downloaded toolchain (hundreds of MB)
+tools/x/
+tools/sdk/
+tools/*.zip
+
+# Build output
+build/
+dist/
+res-tmp/
+*.idsig
+
+# Local test scratch (browser profile, third-party bundle)
+tools/chrome-profile/
+tools/main.js
+
+# Misc
+__pycache__/
+*.pyc
+Thumbs.db
+.DS_Store

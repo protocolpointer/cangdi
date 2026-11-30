@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="window_bg">#FF0E1116</color>
+    <color name="bar_bg">#FF0E1116</color>
+    <color name="error_text">#FFB6BCC6</color>
+</resources>
